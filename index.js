@@ -3,14 +3,24 @@ const Anthropic = require("@anthropic-ai/sdk");
 const axios = require("axios");
 const fs = require("fs");
 const path = require("path");
+const nodemailer = require("nodemailer");
 
 const app = express();
 app.use(express.json());
 
 const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 const conversations = new Map();
-const humanTakenOver = new Set(); // Números donde un humano está atendiendo
+const humanTakenOver = new Set();
 const MAX_HISTORY = 20;
+
+// ─── Configurar email ─────────────────────────────────────────────────────────
+const transporter = nodemailer.createTransport({
+  service: "gmail",
+  auth: {
+    user: process.env.EMAIL_USER,
+    pass: process.env.EMAIL_PASS
+  }
+});
 
 // ─── Cargar inventario CSV al inicio ─────────────────────────────────────────
 let inventario = [];
@@ -19,7 +29,7 @@ function cargarInventario() {
     const csvPath = path.join(__dirname, "inventario.csv");
     if (fs.existsSync(csvPath)) {
       const content = fs.readFileSync(csvPath, "utf8");
-      const lines = content.split("\n").slice(1); // saltar header
+      const lines = content.split("\n").slice(1);
       inventario = lines
         .filter(line => line.trim())
         .map(line => {
@@ -55,7 +65,6 @@ async function buscarEnShopify(query) {
     );
     const products = response.data.products;
     if (!products || products.length === 0) return null;
-
     return products.map(p => ({
       nombre: p.title,
       precio: p.variants?.[0]?.price || "Consultar",
@@ -99,15 +108,34 @@ async function sendWhatsAppMessage(to, text) {
       }
     );
   } catch (error) {
-    console.error("❌ Error enviando mensaje:", JSON.stringify(error.response?.data || error.message));
+    console.error("❌ Error enviando mensaje WhatsApp:", JSON.stringify(error.response?.data || error.message));
   }
 }
 
-// ─── Notificar al asesor humano ───────────────────────────────────────────────
+// ─── Notificar al asesor por email ───────────────────────────────────────────
 async function notificarHumano(clientePhone, mensajeCliente, motivo) {
-  const alerta = `🔔 *TRANSFERENCIA REQUERIDA*\n\n👤 Cliente: +${clientePhone}\n💬 Mensaje: "${mensajeCliente}"\n📋 Motivo: ${motivo}\n\nEscríbele directamente para atenderlo.`;
-  await sendWhatsAppMessage(process.env.HUMAN_PHONE, alerta);
-  console.log(`📲 Notificación enviada al asesor para cliente ${clientePhone}`);
+  try {
+    await transporter.sendMail({
+      from: process.env.EMAIL_USER,
+      to: process.env.EMAIL_USER,
+      subject: `🔔 TRANSFERENCIA REQUERIDA — Cliente +${clientePhone}`,
+      html: `
+        <h2>🔔 Transferencia requerida</h2>
+        <p><strong>👤 Cliente:</strong> +${clientePhone}</p>
+        <p><strong>💬 Mensaje:</strong> "${mensajeCliente}"</p>
+        <p><strong>📋 Motivo:</strong> ${motivo}</p>
+        <hr>
+        <p>Escríbele directamente al cliente para atenderlo.</p>
+        <p><strong>Para reanudar el bot</strong> después de atender, abre este link:<br>
+        <a href="https://whatsapp-bot-production-6236.up.railway.app/reanudar/${clientePhone}">
+          Reanudar bot para +${clientePhone}
+        </a></p>
+      `
+    });
+    console.log(`📧 Email de notificación enviado para cliente ${clientePhone}`);
+  } catch (err) {
+    console.error("❌ Error enviando email:", err.message);
+  }
 }
 
 // ─── Definición de tools para Claude ─────────────────────────────────────────
@@ -199,7 +227,6 @@ app.post("/webhook", async (req, res) => {
   const text = message.text.body;
   console.log(`📩 ${phone}: ${text}`);
 
-  // Si un humano está atendiendo, ignorar mensajes del bot
   if (humanTakenOver.has(phone)) {
     console.log(`⏸️ Bot pausado para ${phone} — asesor humano atendiendo`);
     return;
@@ -216,7 +243,6 @@ app.post("/webhook", async (req, res) => {
     let iterations = 0;
     const MAX_ITERATIONS = 10;
 
-    // Agentic loop — Claude puede usar múltiples tools en secuencia
     while (iterations < MAX_ITERATIONS) {
       iterations++;
 
@@ -228,7 +254,6 @@ app.post("/webhook", async (req, res) => {
         messages: messages
       });
 
-      // Respuesta final de texto
       if (response.stop_reason === "end_turn") {
         finalReply = response.content
           .filter(b => b.type === "text")
@@ -237,7 +262,6 @@ app.post("/webhook", async (req, res) => {
         break;
       }
 
-      // Claude quiere usar una tool
       if (response.stop_reason === "tool_use") {
         const assistantContent = response.content;
         messages.push({ role: "assistant", content: assistantContent });
@@ -257,7 +281,6 @@ app.post("/webhook", async (req, res) => {
               content: JSON.stringify(result)
             });
 
-            // Si fue transferencia, notificar cliente y parar el loop
             if (block.name === "transferir_a_humano" && result.transferido) {
               await sendWhatsAppMessage(phone, "Un momento, ya te atiendo un asesor de Hipercentro Electrónico 🙌");
               history.push({ role: "assistant", content: "Un momento, ya te atiendo un asesor de Hipercentro Electrónico 🙌" });
@@ -284,7 +307,7 @@ app.post("/webhook", async (req, res) => {
   }
 });
 
-// ─── Reanudar bot (cuando asesor termine de atender) ─────────────────────────
+// ─── Reanudar bot ─────────────────────────────────────────────────────────────
 app.post("/reanudar/:phone", (req, res) => {
   const phone = req.params.phone;
   humanTakenOver.delete(phone);
@@ -292,7 +315,13 @@ app.post("/reanudar/:phone", (req, res) => {
   res.json({ success: true, mensaje: `Bot reanudado para ${phone}` });
 });
 
-// ─── Health check ─────────────────────────────────────────────────────────────
+app.get("/reanudar/:phone", (req, res) => {
+  const phone = req.params.phone;
+  humanTakenOver.delete(phone);
+  console.log(`▶️ Bot reanudado para ${phone} via GET`);
+  res.send(`✅ Bot reanudado para +${phone}. Ya puede seguir respondiendo automáticamente.`);
+});
+
 app.get("/", (req, res) => res.json({
   status: "ok ✅",
   inventario_productos: inventario.length,
